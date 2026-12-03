@@ -157,7 +157,7 @@ export default function PaperTradeCard({
                         loading={aiTradeActing === `execute-${decision.id}`}
                         disabled={!canExecute || !marketOpen}
                       >
-                        执行到模拟盘
+                        即时模拟执行
                       </Button>
                     </Space>
                   </div>
@@ -192,33 +192,36 @@ export default function PaperTradeCard({
 
         <Space wrap className="trade-shortcuts">
           <Button
-            type="primary"
             disabled={!marketOpen}
             onClick={() =>
               onQuickTrade(
                 snapshot.stock_code,
                 "buy",
                 quickTradeQuantity,
-                snapshot.in_watchlist ? `一键买入自选 ${quickTradeQuantity} 股` : `一键买入 ${quickTradeQuantity} 股`,
+                snapshot.in_watchlist ? `即时模拟买入自选 ${quickTradeQuantity} 股` : `即时模拟买入 ${quickTradeQuantity} 股`,
               )
             }
             loading={paperOrdering}
           >
-            {snapshot.in_watchlist ? `一键买入自选 ${quickTradeQuantity} 股` : `一键买入 ${quickTradeQuantity} 股`}
+            {snapshot.in_watchlist ? `即时模拟买入自选 ${quickTradeQuantity} 股` : `即时模拟买入 ${quickTradeQuantity} 股`}
           </Button>
           <Button
             disabled={!marketOpen}
-            onClick={() => onQuickTrade(snapshot.stock_code, "sell", quickTradeQuantity, `一键卖出 ${quickTradeQuantity} 股`)}
+            onClick={() => onQuickTrade(snapshot.stock_code, "sell", quickTradeQuantity, `即时模拟卖出 ${quickTradeQuantity} 股`)}
             loading={paperOrdering}
           >
-            一键卖出 {quickTradeQuantity} 股
+            即时模拟卖出 {quickTradeQuantity} 股
           </Button>
         </Space>
 
+        <Text type="secondary">限价委托可在盘后提交，有效至安排的交易日收盘。进度可在模拟盘查看。</Text>
         <Form form={paperForm} layout="vertical" initialValues={{ quantity: 100, note: "" }}>
           <div className="trade-form-grid">
             <Form.Item label="交易数量" name="quantity" rules={[{ required: true, message: "请输入数量" }]}>
               <InputNumber min={100} step={100} style={{ width: "100%" }} />
+            </Form.Item>
+            <Form.Item label="限价" name="limit_price" rules={[{ required: true, message: "请输入限价" }]}>
+              <InputNumber min={0.01} precision={2} step={0.01} style={{ width: "100%" }} />
             </Form.Item>
             <Form.Item label="备注" name="note">
               <Input.TextArea autoSize={{ minRows: 1, maxRows: 2 }} placeholder="这次模拟交易想验证什么" />
@@ -245,11 +248,11 @@ export default function PaperTradeCard({
             <Input.TextArea autoSize={{ minRows: 1, maxRows: 2 }} placeholder="补充交易计划、观察点和风险项" />
           </Form.Item>
           <Space wrap>
-            <Button type="primary" onClick={() => onPaperOrder("buy")} loading={paperOrdering} disabled={!marketOpen}>
-              按填写数量买入
+            <Button type="primary" onClick={() => onPaperOrder("buy")} loading={paperOrdering}>
+              提交限价买入
             </Button>
-            <Button onClick={() => onPaperOrder("sell")} loading={paperOrdering} disabled={!marketOpen}>
-              按填写数量卖出
+            <Button onClick={() => onPaperOrder("sell")} loading={paperOrdering}>
+              提交限价卖出
             </Button>
             <Button onClick={onSavePlan} loading={planSaving}>
               {snapshot.paper_plan_id ? "更新计划" : "保存计划"}

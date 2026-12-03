@@ -1,9 +1,14 @@
 import { Alert, Badge, Button, Card, Progress, Space, Table, Tag, Typography } from "antd";
 
+import PaperPerformancePanel from "./PaperPerformancePanel";
+import PaperDataStatusPanel from "./PaperDataStatusPanel";
+import PaperLimitOrdersPanel from "./PaperLimitOrdersPanel";
+import PaperPositionTimeline from "./PaperPositionTimeline";
 import PaperSummaryCards from "./PaperSummaryCards";
 import CompactEmpty from "./CompactEmpty";
 import MarketStatusNotice from "./MarketStatusNotice";
 import RecommendationPerformancePanel from "./RecommendationPerformancePanel";
+import SelectionResearchPanel from "./SelectionResearchPanel";
 import StrategyStabilityPanel from "./StrategyStabilityPanel";
 import { capText, colorStyle, numberText, percentText } from "../lib/formatters";
 
@@ -25,6 +30,7 @@ export default function PaperPortfolioPanel({
   onQuickTrade,
   onRefreshRecommendations,
   onRefreshPerformance,
+  onRefreshPortfolio,
   onRunStrategyStability,
 }) {
   const positions = portfolio?.positions ?? [];
@@ -135,7 +141,7 @@ export default function PaperPortfolioPanel({
                 );
               }}
             >
-              买入
+              即时模拟买入
             </Button>
           ) : (
             <Button size="small" disabled>观察</Button>
@@ -286,6 +292,7 @@ export default function PaperPortfolioPanel({
           )}
         />
       ) : null}
+      <PaperPerformancePanel latestTradeId={trades[0]?.id} />
       <Card
         variant="borderless"
         className="table-card trade-recommendation-card"
@@ -361,6 +368,11 @@ export default function PaperPortfolioPanel({
           onRow={(record) => ({ onClick: () => onSelectCode(record.stock_code) })}
         />
       </Card>
+      <SelectionResearchPanel
+        latestRunId={recommendationSummary?.run_id}
+        onRegenerate={onRefreshRecommendations}
+        onSelectCode={onSelectCode}
+      />
       <StrategyStabilityPanel
         stability={strategyStability}
         loading={strategyStabilityLoading}
@@ -383,6 +395,15 @@ export default function PaperPortfolioPanel({
           onRow={(record) => ({ onClick: () => onSelectCode(record.stock_code) })}
         />
       </Card>
+      <PaperDataStatusPanel onPortfolioChange={onRefreshPortfolio} />
+      <PaperLimitOrdersPanel onPortfolioChange={onRefreshPortfolio} onSelectCode={onSelectCode} />
+      <PaperPositionTimeline
+        events={portfolio?.position_events}
+        activeRisks={portfolio?.active_position_risks}
+        loading={loading}
+        onRefresh={onRefreshPortfolio}
+        onSelectCode={onSelectCode}
+      />
       <Card variant="borderless" className="table-card" title="最近成交" loading={loading}>
         <Table
           rowKey="id"

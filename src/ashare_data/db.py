@@ -263,6 +263,51 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_paper_trade_plans_account_status
             ON paper_trade_plans (account_id, status, updated_at DESC, id DESC);
 
+            CREATE TABLE IF NOT EXISTS paper_position_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                stock_code TEXT NOT NULL,
+                stock_name TEXT,
+                plan_id INTEGER,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                risk_key TEXT,
+                UNIQUE (account_id, stock_code, risk_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_paper_position_events_account_time
+                ON paper_position_events(account_id, occurred_at DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS paper_limit_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                stock_code TEXT NOT NULL,
+                stock_name TEXT NOT NULL,
+                market TEXT,
+                side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+                quantity INTEGER NOT NULL,
+                limit_price REAL NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'filled', 'cancelled', 'expired')),
+                submitted_at TEXT NOT NULL,
+                signal_time TEXT,
+                trade_date TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_reason TEXT NOT NULL,
+                quote_time TEXT,
+                quote_price REAL,
+                fill_price REAL,
+                fill_trade_id INTEGER UNIQUE REFERENCES paper_trades(id),
+                note TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                matching_rule TEXT NOT NULL,
+                UNIQUE (account_id, request_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_paper_limit_orders_pending
+                ON paper_limit_orders(status, trade_date, id);
+
             CREATE TABLE IF NOT EXISTS ai_trade_decisions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id TEXT NOT NULL,
@@ -317,6 +362,33 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_ai_recommendation_runs_account_created
             ON ai_recommendation_runs (account_id, created_at DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS stock_industry_memberships (
+                stock_code TEXT PRIMARY KEY,
+                industry TEXT NOT NULL,
+                classification TEXT NOT NULL,
+                source_date TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS paper_selection_notice_cache (
+                stock_code TEXT PRIMARY KEY,
+                notices_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_candidate_audit (
+                run_id INTEGER NOT NULL REFERENCES ai_recommendation_runs(id),
+                stock_code TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                baseline_action TEXT NOT NULL,
+                action TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                PRIMARY KEY (run_id, stock_code)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_candidate_audit_trade_date
+                ON ai_candidate_audit(trade_date, stock_code);
 
             CREATE TABLE IF NOT EXISTS ai_recommendation_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -438,6 +510,31 @@ def init_db() -> None:
             ON stock_change_events (direction, trade_date DESC, event_time DESC);
             """
         )
+        book_columns = {
+            "best_bid": "REAL", "best_ask": "REAL", "bid_lots": "REAL", "ask_lots": "REAL",
+            "book_time": "TEXT", "limit_up_price": "REAL", "limit_down_price": "REAL",
+        }
+        snapshot_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(stock_market_snapshot)")
+        }
+        order_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(paper_limit_orders)")
+        }
+        if book_columns.keys() - snapshot_columns or {"signal_time", "matching_rule"} - order_columns:
+            connection.execute("BEGIN IMMEDIATE")
+            snapshot_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(stock_market_snapshot)")
+            }
+            for name, column_type in book_columns.items():
+                if name not in snapshot_columns:
+                    connection.execute(f"ALTER TABLE stock_market_snapshot ADD COLUMN {name} {column_type}")
+            order_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(paper_limit_orders)")
+            }
+            if "signal_time" not in order_columns:
+                connection.execute("ALTER TABLE paper_limit_orders ADD COLUMN signal_time TEXT")
+            if "matching_rule" not in order_columns:
+                connection.execute("ALTER TABLE paper_limit_orders ADD COLUMN matching_rule TEXT NOT NULL DEFAULT 'book-v1'")
         columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(daily_bars)").fetchall()

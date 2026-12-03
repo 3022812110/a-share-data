@@ -65,7 +65,7 @@ export default function RecommendationPerformancePanel({ performance, loading, o
     <Card
       variant="borderless"
       className="table-card"
-      title="建议是否靠谱"
+      title="推荐后表现"
       loading={loading}
       extra={<Button size="small" onClick={onRefresh} loading={loading}>重新核算</Button>}
     >
@@ -76,6 +76,7 @@ export default function RecommendationPerformancePanel({ performance, loading, o
         description={calibration.summary ?? "系统会自动检查每次建议后续的真实涨跌。"}
         style={{ marginBottom: 12 }}
       />
+      <Text type="secondary">从推荐价计算后续股价涨跌。模拟成交和费用在成交绩效中统计。</Text>
       <div className="paper-stat-grid compact-strip" style={{ marginBottom: 12 }}>
         {summaryHorizons.map((horizon) => {
           const metric = horizons[String(horizon)] ?? {};

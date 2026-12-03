@@ -18,6 +18,13 @@ def china_now() -> datetime:
     return datetime.now(CHINA_TZ)
 
 
+def completed_calendar_cutoff(now: datetime | None = None) -> date:
+    current = _normalize_now(now)
+    if current.time() <= AFTERNOON_CLOSE:
+        return current.date() - timedelta(days=1)
+    return current.date()
+
+
 def china_now_str(now: datetime | None = None) -> str:
     current = _normalize_now(now)
     return current.strftime("%Y-%m-%d %H:%M:%S")

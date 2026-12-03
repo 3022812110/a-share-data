@@ -4,6 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 import html
+import json
 import re
 from typing import Any
 
@@ -282,6 +283,36 @@ def fetch_sector_money_ranks(*, category: str = "industry", limit: int = 8) -> l
             }
         )
     return items
+
+
+def fetch_sina_industry_memberships(source_date: str) -> list[dict[str, str]]:
+    base_url = "https://vip.stock.finance.sina.com.cn"
+    response = _SESSION.get(f"{base_url}/q/view/newSinaHy.php", timeout=8)
+    response.raise_for_status()
+    raw = json.loads(response.text[response.text.index("{"):].strip().rstrip(";"))
+    sectors = [item.split(",", 3)[:3] for item in raw.values()]
+
+    def fetch_members(sector):
+        node, industry, count = sector
+        members = []
+        for page in range(1, (int(count) + 79) // 80 + 1):
+            result = _SESSION.get(
+                f"{base_url}/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+                params={"node": node, "page": page, "num": 80, "sort": "symbol", "asc": 1},
+                timeout=6,
+            )
+            result.raise_for_status()
+            members.extend(
+                {"stock_code": str(item["code"]), "industry": industry,
+                 "classification": "新浪行业", "source_date": source_date}
+                for item in (result.json() or [])
+                if str(item.get("symbol") or "").startswith(("sh", "sz"))
+            )
+        return members
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        batches = executor.map(fetch_members, sectors)
+        return [row for batch in batches for row in batch]
 
 
 def fetch_stock_money_ranks(*, limit: int = 10) -> list[dict[str, Any]]:

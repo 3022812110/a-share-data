@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
+from threading import Lock
 
 import baostock as bs
 import pandas as pd
+
+
+_SESSION_LOCK = Lock()
 
 
 def _normalize_baostock_code(stock_code: str) -> str:
@@ -27,13 +31,33 @@ def _normalize_baostock_code(stock_code: str) -> str:
 
 @contextmanager
 def _baostock_session():
-    login_result = bs.login()
-    try:
-        if login_result.error_code != "0":
-            raise RuntimeError(login_result.error_msg)
-        yield
-    finally:
-        bs.logout()
+    with _SESSION_LOCK:
+        login_result = bs.login()
+        try:
+            if login_result.error_code != "0":
+                raise RuntimeError(login_result.error_msg)
+            yield
+        finally:
+            bs.logout()
+
+
+def fetch_stock_industries() -> list[dict[str, str]]:
+    with _baostock_session():
+        result = bs.query_stock_industry()
+        if result.error_code != "0":
+            raise RuntimeError(result.error_msg)
+        rows = []
+        while result.next():
+            row = dict(zip(result.fields, result.get_row_data()))
+            code = row.get("code", "")
+            if code.startswith(("sh.", "sz.")) and row.get("industry") and row.get("industryClassification"):
+                rows.append({
+                    "stock_code": code.split(".", 1)[1],
+                    "industry": row["industry"],
+                    "classification": row["industryClassification"],
+                    "source_date": row.get("updateDate", ""),
+                })
+        return rows
 
 
 def fetch_baostock_daily_bars(

@@ -198,7 +198,11 @@ def build_portfolio_risk_diagnosis(
     flags: list[str] = []
     urgent_flags: list[str] = []
     position_actions: list[dict[str, Any]] = []
+    stale_count = 0
     for position in positions:
+        if position.get("quote_fresh") is False:
+            stale_count += 1
+            continue
         current_price = float(position.get("current_price") or 0)
         stop_loss_price = float(position.get("stop_loss_price") or 0)
         item_market_value = float(position.get("market_value") or 0)
@@ -257,6 +261,10 @@ def build_portfolio_risk_diagnosis(
         level = "low"
         label = "保持等待"
         summary = "账户没有持仓，等待系统重新开放买入并出现合格建议。"
+    elif stale_count:
+        level = "medium"
+        label = "等待新行情"
+        summary = f"有 {stale_count} 只持仓行情延迟，价格风险待更新。"
     else:
         level = "low"
         label = "继续观察"

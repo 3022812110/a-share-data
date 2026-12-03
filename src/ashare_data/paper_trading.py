@@ -5,6 +5,7 @@ from datetime import datetime
 from .data_health import expected_latest_trade_date
 from .db import get_connection, init_db
 from .market_clock import china_now_str, get_a_share_market_status, require_a_share_market_open
+from .paper_events import load_position_events, quote_is_recent, record_plan_event, record_position_risks
 from .trade_risk import build_portfolio_risk_diagnosis, evaluate_buy_order_risk, load_market_risk_context
 from .watchlist import normalize_stock_code
 
@@ -71,7 +72,7 @@ def _normalize_review_payload(review: dict[str, object] | None) -> dict[str, obj
 def _snapshot_for_code(connection, stock_code: str):
     return connection.execute(
         """
-        SELECT stock_code, stock_name, market, price, trade_time, fetched_at
+        SELECT stock_code, stock_name, market, price, change_pct, trade_time, fetched_at
         FROM stock_market_snapshot
         WHERE stock_code = ?
         """,
@@ -307,7 +308,12 @@ def _create_trade_plan(
             opened_at,
         ),
     )
-    return int(cursor.lastrowid)
+    plan_id = int(cursor.lastrowid)
+    record_plan_event(
+        connection, account_id=account_id, stock=snapshot, plan_id=plan_id,
+        event_type="plan_created", timestamp=opened_at, details=fields,
+    )
+    return plan_id
 
 
 def _update_open_plan(
@@ -345,6 +351,16 @@ def _update_open_plan(
             int(plan_row["id"]),
         ),
     )
+    changes = {
+        key: {"before": plan_row[key], "after": value}
+        for key, value in fields.items()
+        if plan_row[key] != value
+    }
+    if changes:
+        record_plan_event(
+            connection, account_id=plan_row["account_id"], stock=plan_row, plan_id=plan_row["id"],
+            event_type="plan_updated", timestamp=updated_at, details={"changes": changes},
+        )
 
 
 def _close_plan(connection, plan_row, *, trade_id: int, closed_at: str, review: dict[str, object]) -> None:
@@ -389,10 +405,14 @@ def get_paper_portfolio(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, objec
                 p.quantity,
                 p.avg_cost,
                 p.opened_at,
+                p.updated_at AS position_updated_at,
+                ot.trade_time AS first_trade_time,
+                tp.updated_at AS plan_updated_at,
                 s.price AS current_price,
                 s.pre_close,
                 s.change_pct,
                 s.trade_time,
+                CASE WHEN s.source = 'tencent' THEN s.book_time ELSE s.trade_time END AS risk_quote_time,
                 tp.id AS plan_id,
                 tp.entry_reason,
                 tp.planned_holding_days,
@@ -431,6 +451,7 @@ def get_paper_portfolio(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, objec
                 ORDER BY id DESC
                 LIMIT 1
             )
+            LEFT JOIN paper_trades ot ON ot.id = tp.opened_trade_id
             WHERE p.account_id = ?
             ORDER BY p.updated_at DESC, p.stock_code
             """,
@@ -502,8 +523,10 @@ def get_paper_portfolio(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, objec
         ).fetchone()
 
     positions = []
+    observed_at = china_now_str()
     for row in position_rows:
         item = dict(row)
+        item["quote_fresh"] = quote_is_recent(item["risk_quote_time"], observed_at, snapshot_date)
         item["sellable_quantity"] = int(item["sellable_quantity"] or 0)
         item["frozen_quantity"] = max(int(item["quantity"] or 0) - item["sellable_quantity"], 0)
         positions.append(item)
@@ -582,6 +605,11 @@ def get_paper_portfolio(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, objec
             """,
             (account_id,),
         ).fetchall()
+        active_position_risks = record_position_risks(
+            connection, account_id=account_id, positions=positions, total_assets=total_assets,
+            as_of=snapshot_date, trade_gate=market_context["trade_gate"], observed_at=observed_at,
+        )
+        position_events = load_position_events(connection, account_id=account_id, trades=trades)
 
     previous_assets = float(previous_snapshot["total_assets"] or 0) if previous_snapshot else 0.0
     daily_return_pct = round((daily_pnl / previous_assets) * 100, 2) if previous_assets else round((daily_pnl / total_assets) * 100, 2) if total_assets else 0.0
@@ -614,6 +642,8 @@ def get_paper_portfolio(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, objec
         "market_status": get_a_share_market_status(),
         "market_context": market_context,
         "risk_diagnosis": risk_diagnosis,
+        "active_position_risks": active_position_risks,
+        "position_events": position_events,
         "equity_curve": [dict(row) for row in equity_rows],
     }
 
@@ -678,6 +708,30 @@ def execute_paper_order(
 ) -> dict[str, object]:
     init_db()
     market_status = require_a_share_market_open()
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        result = execute_paper_fill(
+            connection, stock_code=stock_code, side=side, quantity=quantity, price=price,
+            note=note, plan=plan, review=review, account_id=account_id,
+            trade_date=str(market_status["trade_date"]),
+        )
+    return {**result, "portfolio": get_paper_portfolio(account_id=account_id)}
+
+
+def execute_paper_fill(
+    connection,
+    *,
+    stock_code: str,
+    side: str,
+    quantity: int,
+    trade_date: str,
+    price: float | None = None,
+    note: str = "",
+    plan: dict[str, object] | None = None,
+    review: dict[str, object] | None = None,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> dict[str, object]:
+    """Apply a fill inside the caller's write transaction."""
     normalized_code = normalize_stock_code(stock_code)
     normalized_side = side.strip().lower()
     if normalized_side not in {"buy", "sell"}:
@@ -686,160 +740,157 @@ def execute_paper_order(
     normalized_plan = _normalize_plan_payload(plan)
     normalized_review = _normalize_review_payload(review)
 
-    with get_connection() as connection:
-        account = _account_row(connection, account_id)
-        snapshot = _snapshot_for_code(connection, normalized_code)
-        if not snapshot:
-            raise ValueError("stock snapshot not found")
+    account = _account_row(connection, account_id)
+    snapshot = _snapshot_for_code(connection, normalized_code)
+    if not snapshot:
+        raise ValueError("stock snapshot not found")
 
-        market_price = float(snapshot["price"] or 0)
-        if market_price <= 0 and price is None:
-            raise ValueError("current price is unavailable")
+    market_price = float(snapshot["price"] or 0)
+    if market_price <= 0 and price is None:
+        raise ValueError("current price is unavailable")
 
-        quoted_price = float(price) if price is not None else market_price
-        if quoted_price <= 0:
-            raise ValueError("price must be greater than 0")
+    quoted_price = float(price) if price is not None else market_price
+    if quoted_price <= 0:
+        raise ValueError("price must be greater than 0")
 
-        now = _utc_now_str()
-        trade_time = china_now_str()
-        trade_date = str(market_status["trade_date"])
-        estimate = _estimate_trade(quoted_price, normalized_quantity, side=normalized_side, market=snapshot["market"])
-        active_plan = _active_plan(connection, account_id, normalized_code)
-        cash_balance = float(account["cash_balance"])
-        realized_pnl = 0.0
-        risk_check = None
+    now = _utc_now_str()
+    trade_time = china_now_str()
+    estimate = _estimate_trade(quoted_price, normalized_quantity, side=normalized_side, market=snapshot["market"])
+    active_plan = _active_plan(connection, account_id, normalized_code)
+    cash_balance = float(account["cash_balance"])
+    realized_pnl = 0.0
+    risk_check = None
 
-        if normalized_side == "buy":
-            market_context = load_market_risk_context(connection, expected_trade_date=trade_date)
-            risk_metrics = _buy_risk_account_metrics(
-                connection,
-                account=account,
-                account_id=account_id,
-                stock_code=normalized_code,
-                trade_date=trade_date,
-            )
-            risk_check = evaluate_buy_order_risk(
-                market_context=market_context,
-                total_assets=risk_metrics["total_assets"],
-                current_market_value=risk_metrics["market_value"],
-                current_stock_value=risk_metrics["current_stock_value"],
-                order_cash=estimate["cash_delta"],
-                daily_pnl=risk_metrics["daily_pnl"],
-                account_return_pct=risk_metrics["account_return_pct"],
-                stock_change_pct=snapshot["change_pct"],
-            )
-            if not risk_check["allowed"]:
-                raise ValueError(f"风控拒绝买入：{'；'.join(risk_check['reasons'])}")
-            if cash_balance < estimate["cash_delta"]:
-                raise ValueError("insufficient cash balance")
-            lot_cost_price = round(estimate["cash_delta"] / normalized_quantity, 4)
-            connection.execute(
-                """
-                INSERT INTO paper_position_lots (
-                    account_id, stock_code, stock_name, market, trade_date, trade_time,
-                    quantity, remaining_quantity, cost_price, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    account_id,
-                    normalized_code,
-                    snapshot["stock_name"],
-                    snapshot["market"],
-                    trade_date,
-                    trade_time,
-                    normalized_quantity,
-                    normalized_quantity,
-                    lot_cost_price,
-                    now,
-                    now,
-                ),
-            )
-            cash_balance -= estimate["cash_delta"]
-            next_quantity, next_avg_cost = _sync_position_from_lots(connection, account_id, normalized_code, snapshot, now)
-        else:
-            sellable_quantity = _sellable_quantity(connection, account_id, normalized_code, trade_date)
-            if sellable_quantity < normalized_quantity:
-                raise ValueError(f"T+1限制：今日可卖 {sellable_quantity} 股，无法卖出 {normalized_quantity} 股")
-            cost_basis = _consume_sell_lots(connection, account_id, normalized_code, normalized_quantity, trade_date, now)
-            cash_balance += estimate["cash_delta"]
-            realized_pnl = round(estimate["cash_delta"] - cost_basis, 2)
-            next_quantity, next_avg_cost = _sync_position_from_lots(connection, account_id, normalized_code, snapshot, now)
-
+    if normalized_side == "buy":
+        market_context = load_market_risk_context(connection, expected_trade_date=trade_date)
+        risk_metrics = _buy_risk_account_metrics(
+            connection,
+            account=account,
+            account_id=account_id,
+            stock_code=normalized_code,
+            trade_date=trade_date,
+        )
+        risk_check = evaluate_buy_order_risk(
+            market_context=market_context,
+            total_assets=risk_metrics["total_assets"],
+            current_market_value=risk_metrics["market_value"],
+            current_stock_value=risk_metrics["current_stock_value"],
+            order_cash=estimate["cash_delta"],
+            daily_pnl=risk_metrics["daily_pnl"],
+            account_return_pct=risk_metrics["account_return_pct"],
+            stock_change_pct=snapshot["change_pct"],
+        )
+        if not risk_check["allowed"]:
+            raise ValueError(f"风控拒绝买入：{'；'.join(risk_check['reasons'])}")
+        if cash_balance < estimate["cash_delta"]:
+            raise ValueError("insufficient cash balance")
+        lot_cost_price = round(estimate["cash_delta"] / normalized_quantity, 4)
         connection.execute(
             """
-            UPDATE paper_accounts
-            SET cash_balance = ?, updated_at = ?
-            WHERE account_id = ?
-            """,
-            (round(cash_balance, 2), now, account_id),
-        )
-
-        active_plan_id = int(active_plan["id"]) if active_plan else None
-        trade_cursor = connection.execute(
-            """
-            INSERT INTO paper_trades (
-                account_id, stock_code, stock_name, market, plan_id, side, quantity,
-                quoted_price, price, amount, gross_amount, commission_fee, stamp_duty_fee,
-                transfer_fee, slippage_rate, total_fees, net_amount, realized_pnl,
-                note, trade_time, created_at
+            INSERT INTO paper_position_lots (
+                account_id, stock_code, stock_name, market, trade_date, trade_time,
+                quantity, remaining_quantity, cost_price, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id,
                 normalized_code,
                 snapshot["stock_name"],
                 snapshot["market"],
-                active_plan_id,
-                normalized_side,
-                normalized_quantity,
-                estimate["quoted_price"],
-                estimate["execution_price"],
-                estimate["gross_amount"],
-                estimate["gross_amount"],
-                estimate["commission_fee"],
-                estimate["stamp_duty_fee"],
-                estimate["transfer_fee"],
-                estimate["slippage_rate"],
-                estimate["total_fees"],
-                estimate["cash_delta"],
-                realized_pnl,
-                note.strip(),
+                trade_date,
                 trade_time,
+                normalized_quantity,
+                normalized_quantity,
+                lot_cost_price,
+                now,
                 now,
             ),
         )
-        trade_id = int(trade_cursor.lastrowid)
+        cash_balance -= estimate["cash_delta"]
+        next_quantity, next_avg_cost = _sync_position_from_lots(connection, account_id, normalized_code, snapshot, now)
+    else:
+        sellable_quantity = _sellable_quantity(connection, account_id, normalized_code, trade_date)
+        if sellable_quantity < normalized_quantity:
+            raise ValueError(f"T+1限制：今日可卖 {sellable_quantity} 股，无法卖出 {normalized_quantity} 股")
+        cost_basis = _consume_sell_lots(connection, account_id, normalized_code, normalized_quantity, trade_date, now)
+        cash_balance += estimate["cash_delta"]
+        realized_pnl = round(estimate["cash_delta"] - cost_basis, 2)
+        next_quantity, next_avg_cost = _sync_position_from_lots(connection, account_id, normalized_code, snapshot, now)
 
-        if normalized_side == "buy":
-            if active_plan:
-                _update_open_plan(
-                    connection,
-                    active_plan,
-                    plan=normalized_plan,
-                    note=note,
-                    updated_at=now,
-                    trade_id=trade_id,
-                )
-            else:
-                created_plan_id = _create_trade_plan(
-                    connection,
-                    account_id=account_id,
-                    snapshot=snapshot,
-                    trade_id=trade_id,
-                    opened_at=now,
-                    plan=normalized_plan,
-                    note=note,
-                )
-                connection.execute(
-                    "UPDATE paper_trades SET plan_id = ? WHERE id = ?",
-                    (created_plan_id, trade_id),
-                )
-        elif active_plan and next_quantity == 0:
-            _close_plan(connection, active_plan, trade_id=trade_id, closed_at=now, review=normalized_review)
+    connection.execute(
+        """
+        UPDATE paper_accounts
+        SET cash_balance = ?, updated_at = ?
+        WHERE account_id = ?
+        """,
+        (round(cash_balance, 2), now, account_id),
+    )
 
-    portfolio = get_paper_portfolio(account_id=account_id)
+    active_plan_id = int(active_plan["id"]) if active_plan else None
+    trade_cursor = connection.execute(
+        """
+        INSERT INTO paper_trades (
+            account_id, stock_code, stock_name, market, plan_id, side, quantity,
+            quoted_price, price, amount, gross_amount, commission_fee, stamp_duty_fee,
+            transfer_fee, slippage_rate, total_fees, net_amount, realized_pnl,
+            note, trade_time, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            account_id,
+            normalized_code,
+            snapshot["stock_name"],
+            snapshot["market"],
+            active_plan_id,
+            normalized_side,
+            normalized_quantity,
+            estimate["quoted_price"],
+            estimate["execution_price"],
+            estimate["gross_amount"],
+            estimate["gross_amount"],
+            estimate["commission_fee"],
+            estimate["stamp_duty_fee"],
+            estimate["transfer_fee"],
+            estimate["slippage_rate"],
+            estimate["total_fees"],
+            estimate["cash_delta"],
+            realized_pnl,
+            note.strip(),
+            trade_time,
+            now,
+        ),
+    )
+    trade_id = int(trade_cursor.lastrowid)
+
+    if normalized_side == "buy":
+        if active_plan:
+            _update_open_plan(
+                connection,
+                active_plan,
+                plan=normalized_plan,
+                note=note,
+                updated_at=now,
+                trade_id=trade_id,
+            )
+        else:
+            created_plan_id = _create_trade_plan(
+                connection,
+                account_id=account_id,
+                snapshot=snapshot,
+                trade_id=trade_id,
+                opened_at=now,
+                plan=normalized_plan,
+                note=note,
+            )
+            connection.execute(
+                "UPDATE paper_trades SET plan_id = ? WHERE id = ?",
+                (created_plan_id, trade_id),
+            )
+    elif active_plan and next_quantity == 0:
+        _close_plan(connection, active_plan, trade_id=trade_id, closed_at=now, review=normalized_review)
+
     return {
         "status": "ok",
         "stock_code": normalized_code,
@@ -855,7 +906,7 @@ def execute_paper_order(
         "position_quantity": next_quantity,
         "avg_cost": next_avg_cost,
         "risk_check": risk_check,
-        "portfolio": portfolio,
+        "trade_id": trade_id,
     }
 
 
@@ -884,6 +935,7 @@ def upsert_trade_plan(
     )
     now = _utc_now_str()
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         snapshot = _snapshot_for_code(connection, normalized_code)
         if not snapshot:
             raise ValueError("stock snapshot not found")

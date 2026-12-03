@@ -7,6 +7,10 @@ from typing import Any
 
 from .data_health import expected_latest_trade_date, load_data_health
 from .db import get_connection
+from .market_clock import get_a_share_market_status
+from .paper_monitor import PAPER_POLL_SECONDS, refresh_paper_monitor
+from .paper_orders import process_limit_orders
+from .paper_trading import get_paper_portfolio
 from .recommendation_performance import refresh_recommendation_performance
 from .stock_market import sync_stock_market_snapshot
 from .sync import sync_daily_bars_for_codes
@@ -15,6 +19,7 @@ from .sync import sync_daily_bars_for_codes
 _REFRESH_LOCK = threading.Lock()
 _STOP_EVENT = threading.Event()
 _THREAD: threading.Thread | None = None
+_PAPER_THREAD: threading.Thread | None = None
 
 
 def sync_tracked_snapshot_daily_bars(stock_codes: list[str]) -> int:
@@ -93,13 +98,23 @@ def refresh_market_data(*, background: bool = False) -> dict[str, Any]:
         return {"status": "already_running", "data_health": load_data_health()}
     try:
         result = sync_stock_market_snapshot()
+        result["paper_orders_filled"] = process_limit_orders()
         end_date = expected_latest_trade_date()
         with get_connection() as connection:
+            accounts_with_positions = connection.execute(
+                "SELECT DISTINCT account_id FROM paper_positions WHERE quantity > 0"
+            ).fetchall()
             tracked_rows = connection.execute(
                 """
                 SELECT stock_code FROM watchlist WHERE is_active = 1
                 UNION
                 SELECT stock_code FROM paper_positions WHERE quantity > 0
+                UNION
+                SELECT stock_code FROM (
+                    SELECT stock_code FROM ai_candidate_audit
+                    WHERE trade_date >= date(?, '-30 days') AND (baseline_action = 'buy' OR action = 'buy')
+                    GROUP BY stock_code ORDER BY MAX(trade_date) DESC LIMIT 24
+                )
                 UNION
                 SELECT stock_code FROM (
                     SELECT stock_code, MAX(recommendation_date) AS latest_recommendation_date
@@ -112,8 +127,10 @@ def refresh_market_data(*, background: bool = False) -> dict[str, Any]:
                 )
                 ORDER BY stock_code
                 """,
-                (end_date.isoformat(),),
+                (end_date.isoformat(), end_date.isoformat()),
             ).fetchall()
+        for row in accounts_with_positions:
+            get_paper_portfolio(account_id=row["account_id"])
         tracked_codes = [row["stock_code"] for row in tracked_rows]
         daily_results: list[dict[str, Any]] = []
         if tracked_codes:
@@ -149,21 +166,32 @@ def _scheduler_loop() -> None:
             if health.get("needs_refresh"):
                 refresh_market_data(background=True)
         except Exception:
-            # Upstream providers are best effort. A later scheduler tick or the
-            # manual refresh button can recover without taking the API down.
+            # An unavailable upstream can be retried on the next tick.
             pass
         _STOP_EVENT.wait(180)
 
 
+def _paper_monitor_loop() -> None:
+    while not _STOP_EVENT.is_set():
+        try:
+            refresh_paper_monitor(get_a_share_market_status())
+        except Exception:
+            # A failed tick is visible through the monitor's stale heartbeat.
+            pass
+        _STOP_EVENT.wait(PAPER_POLL_SECONDS)
+
+
 def start_market_refresh_scheduler() -> None:
-    global _THREAD
+    global _THREAD, _PAPER_THREAD
     if os.environ.get("DISABLE_MARKET_AUTO_REFRESH") == "1":
         return
-    if _THREAD and _THREAD.is_alive():
-        return
     _STOP_EVENT.clear()
-    _THREAD = threading.Thread(target=_scheduler_loop, name="market-refresh", daemon=True)
-    _THREAD.start()
+    if not _THREAD or not _THREAD.is_alive():
+        _THREAD = threading.Thread(target=_scheduler_loop, name="market-refresh", daemon=True)
+        _THREAD.start()
+    if not _PAPER_THREAD or not _PAPER_THREAD.is_alive():
+        _PAPER_THREAD = threading.Thread(target=_paper_monitor_loop, name="paper-monitor", daemon=True)
+        _PAPER_THREAD.start()
 
 
 def stop_market_refresh_scheduler() -> None:

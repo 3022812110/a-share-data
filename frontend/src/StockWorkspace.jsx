@@ -88,6 +88,7 @@ export default function StockWorkspace() {
   const [analysisPanelOpen, setAnalysisPanelOpen] = React.useState(false);
   const [backtest, setBacktest] = React.useState(null);
   const [backtesting, setBacktesting] = React.useState(false);
+  const limitOrderRequest = React.useRef(null);
   const [paperPortfolio, setPaperPortfolio] = React.useState({ account: {}, positions: [], trades: [] });
   const [paperLoading, setPaperLoading] = React.useState(false);
   const [paperOrdering, setPaperOrdering] = React.useState(false);
@@ -284,6 +285,7 @@ export default function StockWorkspace() {
       default_trade_quantity: snapshot.default_trade_quantity ?? 100,
     });
     paperForm.setFieldsValue({
+      limit_price: snapshot.price == null ? undefined : Number(Number(snapshot.price).toFixed(2)),
       quantity: snapshot.default_trade_quantity ?? 100,
       note: "",
       entry_reason: snapshot.paper_entry_reason ?? snapshot.notes ?? "",
@@ -517,10 +519,6 @@ export default function StockWorkspace() {
 
   const handlePaperOrder = async (side) => {
     if (!selectedCode) return;
-    if (paperMarketStatus.is_open !== true) {
-      message.warning(paperMarketStatus.reason || "当前不是 A 股交易时间，模拟盘不能买卖");
-      return;
-    }
     setPaperOrdering(true);
     try {
       const values = await paperForm.validateFields();
@@ -528,6 +526,7 @@ export default function StockWorkspace() {
         stock_code: selectedCode,
         side,
         quantity: values.quantity,
+        limit_price: values.limit_price,
         note: values.note ?? "",
       };
       if (side === "buy") {
@@ -540,15 +539,19 @@ export default function StockWorkspace() {
           plan_note: values.plan_note,
         };
       }
-      await request("/api/paper/orders", {
+      const fingerprint = JSON.stringify(payload);
+      if (limitOrderRequest.current?.fingerprint !== fingerprint) {
+        limitOrderRequest.current = { fingerprint, id: window.crypto.randomUUID() };
+      }
+      const order = await request("/api/paper/limit-orders", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, request_id: limitOrderRequest.current.id }),
       });
-      await Promise.all([loadPaperPortfolio(), loadDetail(), loadTradeRecommendations()]);
-      message.success(side === "buy" ? "模拟买入已记录" : "模拟卖出已记录");
+      limitOrderRequest.current = null;
+      message.success(`限价委托 #${order.id} 已提交，有效交易日 ${order.trade_date}`);
     } catch (error) {
       if (!error?.errorFields) {
-        message.error(error.message || "模拟交易失败");
+        message.error(error.message || "提交限价委托失败");
       }
     } finally {
       setPaperOrdering(false);
@@ -925,6 +928,7 @@ export default function StockWorkspace() {
                   onQuickTrade={handleQuickTrade}
                   onRefreshRecommendations={loadTradeRecommendations}
                   onRefreshPerformance={loadRecommendationPerformance}
+                  onRefreshPortfolio={loadPaperPortfolio}
                   onRunStrategyStability={runStrategyStability}
                 />
               ) : activeMenu === "analysis" || activeMenu === "changes" || activeMenu === "funds" ? null : (

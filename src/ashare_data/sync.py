@@ -6,7 +6,7 @@ from .market_data import fetch_realtime_quotes
 from .watchlist import mark_watchlist_synced
 
 
-def upsert_daily_bar_rows(rows: list[dict]) -> None:
+def upsert_daily_bar_rows(rows: list[dict], *, preserve_valid: bool = False) -> None:
     if not rows:
         return
 
@@ -37,8 +37,14 @@ def upsert_daily_bar_rows(rows: list[dict]) -> None:
                 pre_close = excluded.pre_close,
                 source = excluded.source,
                 fetched_at = excluded.fetched_at
+            WHERE NOT :preserve_valid OR NOT (
+                COALESCE(daily_bars.low, 0) > 0
+                AND COALESCE(daily_bars.open, 0) >= daily_bars.low
+                AND COALESCE(daily_bars.close, 0) >= daily_bars.low
+                AND COALESCE(daily_bars.high, 0) >= MAX(daily_bars.open, daily_bars.close)
+            )
             """,
-            rows,
+            [{**row, "preserve_valid": preserve_valid} for row in rows],
         )
 
 

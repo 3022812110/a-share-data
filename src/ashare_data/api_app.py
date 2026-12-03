@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
@@ -25,9 +26,14 @@ from .market_refresh_service import (
     start_market_refresh_scheduler,
     stop_market_refresh_scheduler,
 )
+from .paper_history import backfill_paper_history, load_paper_history_coverage
+from .paper_monitor import load_paper_monitor_status
+from .paper_orders import cancel_limit_order, list_limit_orders, submit_limit_order
+from .paper_performance import load_paper_performance, refresh_performance_benchmark
 from .paper_trading import execute_paper_order, get_paper_portfolio, update_trade_review, upsert_trade_plan
 from .recommendation_performance import load_recommendation_performance
 from .screening_chat_history import load_screening_chat_history, save_screening_chat_history
+from .selection_research import load_selection_review, refresh_selection_sources, selection_refresh_codes
 from .screening_ai import analyze_screening_chat, stream_screening_chat
 from .stock_market import sync_stock_market_snapshot
 from .stock_changes import load_stock_change_history, load_stock_change_types, sync_stock_changes
@@ -74,6 +80,17 @@ class PaperPlanRequest(BaseModel):
     take_profit_price: float | None = Field(default=None, ge=0)
     invalidation_condition: str | None = None
     plan_note: str | None = None
+
+
+class PaperLimitOrderRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    stock_code: str
+    side: Literal["buy", "sell"]
+    quantity: int = Field(ge=100)
+    limit_price: float = Field(gt=0, allow_inf_nan=False)
+    signal_time: datetime | None = None
+    note: str = ""
+    plan: PaperPlanRequest | None = None
 
 
 class ScreeningChatMessage(BaseModel):
@@ -407,6 +424,19 @@ def strategy_prevalidation_status() -> dict[str, object]:
     return get_candidate_prevalidation_status()
 
 
+@app.get("/api/ai-trade/research")
+def ai_trade_research(run_id: int | None = None) -> dict[str, object]:
+    return load_selection_review("default", run_id=run_id)
+
+
+@app.post("/api/ai-trade/research/refresh")
+def refresh_ai_trade_research() -> dict[str, object]:
+    try:
+        return refresh_selection_sources(selection_refresh_codes("default"))
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.get("/api/ai-trade/performance")
 def ai_trade_performance(limit: int = 60) -> dict[str, object]:
     return load_recommendation_performance(limit=limit)
@@ -438,6 +468,58 @@ def apply_generated_ai_trade_decision(decision_id: int) -> dict[str, object]:
 def execute_generated_ai_trade_decision(decision_id: int) -> dict[str, object]:
     try:
         return apply_ai_trade_decision(decision_id, execute_order=True)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/paper/performance")
+def paper_performance() -> dict[str, object]:
+    return load_paper_performance()
+
+
+@app.post("/api/paper/performance/benchmark/refresh")
+def paper_performance_benchmark() -> dict[str, object]:
+    try:
+        return refresh_performance_benchmark()
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="沪深300指数历史行情同步失败") from error
+
+
+@app.get("/api/paper/monitor")
+def paper_monitor() -> dict[str, object]:
+    return load_paper_monitor_status()
+
+
+@app.get("/api/paper/history")
+def paper_history() -> dict[str, object]:
+    return load_paper_history_coverage()
+
+
+@app.post("/api/paper/history/{stock_code}/backfill")
+def paper_history_backfill(stock_code: str) -> dict[str, object]:
+    try:
+        return backfill_paper_history(stock_code)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/paper/limit-orders")
+def paper_limit_orders() -> dict[str, object]:
+    return {"items": list_limit_orders()}
+
+
+@app.post("/api/paper/limit-orders", status_code=201)
+def create_limit_order(payload: PaperLimitOrderRequest) -> dict[str, object]:
+    try:
+        return submit_limit_order(**payload.model_dump(exclude_none=True))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.delete("/api/paper/limit-orders/{order_id}")
+def delete_limit_order(order_id: int) -> dict[str, object]:
+    try:
+        return cancel_limit_order(order_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 

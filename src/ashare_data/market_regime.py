@@ -54,12 +54,13 @@ def ensure_market_index_history(
     *,
     min_bars: int = 260,
     limit: int = DEFAULT_MARKET_INDEX_LIMIT,
+    end_date: str | None = None,
 ) -> pd.DataFrame:
     normalized_code = index_code.upper()
     frame = load_market_index_history(normalized_code)
     latest_date = frame.index.max().date() if not frame.empty else None
     stale_before = datetime.now().date() - timedelta(days=7)
-    if len(frame) >= int(min_bars) and latest_date and latest_date >= stale_before:
+    if end_date is None and len(frame) >= int(min_bars) and latest_date and latest_date >= stale_before:
         return frame
 
     payload = fetch_stock_kline(
@@ -67,12 +68,13 @@ def ensure_market_index_history(
         interval="day",
         adjust="none",
         limit=max(int(limit), int(min_bars)),
+        **({"end": end_date.replace("-", "")} if end_date else {}),
     )
     fetched_at = _utc_now_str()
     rows = []
     for item in payload.get("items") or []:
         trade_date = str(item.get("time") or "")[:10]
-        if not trade_date:
+        if not trade_date or (end_date and trade_date > end_date):
             continue
         rows.append(
             (
@@ -119,7 +121,7 @@ def classify_market_regime(
 ) -> dict[str, Any]:
     prepared = _prepare_market_frame(frame)
     cutoff = pd.Timestamp(as_of_date)
-    history = prepared.loc[prepared.index < cutoff]
+    history = prepared if prepared.empty else prepared.loc[prepared.index < cutoff]
     if len(history) < MIN_MARKET_REGIME_BARS:
         return {
             "regime": "未知",

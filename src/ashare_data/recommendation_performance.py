@@ -137,7 +137,7 @@ def refresh_recommendation_performance(
                 """,
                 (item["stock_code"], item["recommendation_date"], max(PERFORMANCE_HORIZONS)),
             ).fetchall()
-            metrics = calculate_forward_metrics(float(item["base_price"]), bars)
+            metrics = calculate_forward_metrics(float(item["base_price"]), [dict(bar) for bar in bars])
             evaluated_days = min(len(bars), max(PERFORMANCE_HORIZONS))
             latest_date = bars[evaluated_days - 1]["trade_date"] if evaluated_days else None
             updates.append(

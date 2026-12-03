@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from ashare_data.recommendation_performance import _calibration_summary, calculate_forward_metrics, register_recommendation_items
+from ashare_data import db
+
+from ashare_data.recommendation_performance import _calibration_summary, calculate_forward_metrics, load_recommendation_performance, register_recommendation_items
 
 
 class RecommendationPerformanceTest(TestCase):
@@ -28,6 +33,30 @@ class RecommendationPerformanceTest(TestCase):
 
         self.assertIn("1", metrics)
         self.assertNotIn("3", metrics)
+
+    def test_refresh_reads_sqlite_rows_and_persists_metrics(self):
+        with TemporaryDirectory() as directory, patch.object(db, "DB_PATH", Path(directory) / "market.db"):
+            db.init_db()
+            with db.get_connection() as connection:
+                register_recommendation_items(
+                    connection, run_id=1, account_id="default", policy_version="test",
+                    market_context={}, created_at="2026-07-17T07:00:00Z",
+                    recommendations=[{"stock_code": "000001", "price": 10, "recommended_quantity": 100}],
+                )
+                connection.execute(
+                    """
+                    INSERT INTO daily_bars (
+                        stock_code, trade_time, trade_date, close, high, low, source,
+                        adjust_type, k_type, fetched_at
+                    ) VALUES ('000001', '2026-07-20 15:00:00', '2026-07-20', 11, 12, 9,
+                              'test', 1, 1, '2026-07-20T07:00:00Z')
+                    """
+                )
+            result = load_recommendation_performance()
+            stored = load_recommendation_performance(refresh=False)
+
+        self.assertEqual(result["horizons"]["1"]["sample_count"], 1)
+        self.assertEqual(stored["items"][0]["metrics"]["1"]["return_pct"], 10)
 
     def test_calibration_waits_for_twenty_five_day_samples(self):
         result = _calibration_summary({"sample_count": 19, "win_rate_pct": 80, "avg_return_pct": 10})

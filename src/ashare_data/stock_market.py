@@ -310,6 +310,15 @@ def fetch_market_snapshot(stock_rows: list[dict[str, str]]) -> list[dict[str, ob
                     "circulating_market_value": _safe_float(fields[44]),
                     "total_market_value": _safe_float(fields[45]),
                     "source": "tencent",
+                    # Tencent supplies both price limits and the best bid/ask sizes in lots.
+                    "limit_up_price": _safe_float(fields[47]),
+                    "limit_down_price": _safe_float(fields[48]),
+                    "best_bid": _safe_float(fields[9]),
+                    "bid_lots": _safe_float(fields[10]),
+                    "best_ask": _safe_float(fields[19]),
+                    "ask_lots": _safe_float(fields[20]),
+                    "book_time": _normalize_trade_time(fields[30], trade_time)
+                    if len(fields[30].strip()) == 14 and fields[30].strip().isdigit() else None,
                     "trade_time": _normalize_trade_time(fields[30], trade_time),
                     "fetched_at": fetched_at,
                 }
@@ -349,14 +358,15 @@ def upsert_market_snapshot(rows: list[dict[str, object]]) -> None:
                 turnover_ratio, volume_ratio, pe_ratio, pb_ratio, amplitude,
                 open, high, low, pre_close, volume, amount,
                 circulating_market_value, total_market_value, source,
-                trade_time, fetched_at
+                trade_time, fetched_at, best_bid, best_ask, bid_lots, ask_lots, book_time, limit_up_price, limit_down_price
             )
             VALUES (
                 :stock_code, :market, :stock_name, :price, :change_amount, :change_pct,
                 :turnover_ratio, :volume_ratio, :pe_ratio, :pb_ratio, :amplitude,
                 :open, :high, :low, :pre_close, :volume, :amount,
                 :circulating_market_value, :total_market_value, :source,
-                :trade_time, :fetched_at
+                :trade_time, :fetched_at, :best_bid, :best_ask, :bid_lots, :ask_lots, :book_time,
+                :limit_up_price, :limit_down_price
             )
             ON CONFLICT(stock_code) DO UPDATE SET
                 market = excluded.market,
@@ -379,9 +389,23 @@ def upsert_market_snapshot(rows: list[dict[str, object]]) -> None:
                 total_market_value = excluded.total_market_value,
                 source = excluded.source,
                 trade_time = excluded.trade_time,
-                fetched_at = excluded.fetched_at
+                fetched_at = excluded.fetched_at,
+                best_bid = excluded.best_bid,
+                best_ask = excluded.best_ask,
+                bid_lots = excluded.bid_lots,
+                ask_lots = excluded.ask_lots,
+                book_time = excluded.book_time,
+                limit_up_price = excluded.limit_up_price,
+                limit_down_price = excluded.limit_down_price
+            WHERE excluded.trade_time >= stock_market_snapshot.trade_time
             """,
-            rows,
+            [
+                {
+                    "best_bid": None, "best_ask": None, "bid_lots": None, "ask_lots": None, "book_time": None,
+                    "limit_up_price": None, "limit_down_price": None, **row,
+                }
+                for row in rows
+            ],
         )
 
 

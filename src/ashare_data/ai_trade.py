@@ -11,6 +11,7 @@ from .market_feeds import load_market_insights
 from .market_regime import map_current_market_regime
 from .paper_trading import DEFAULT_ACCOUNT_ID, execute_paper_order, get_paper_portfolio, upsert_trade_plan
 from .recommendation_performance import register_recommendation_items
+from .selection_research import SELECTION_RULE_VERSION, load_selection_research
 from .screening_ai import (
     API_KEY_REQUIRED_PROVIDERS,
     DEFAULT_BASE_URLS,
@@ -71,6 +72,10 @@ def generate_ai_trade_decision(
         stability_result=evidence_result,
         current_market_regime=market_context.get("regime"),
     )
+    selection_by_code, selection_summary = load_selection_research(
+        [snapshot], portfolio, market_context["expected_trade_date"],
+    )
+    selection_evidence = selection_by_code[validation_code]
     input_prompt = _build_trade_user_prompt(
         snapshot=snapshot,
         detail=detail,
@@ -78,6 +83,7 @@ def generate_ai_trade_decision(
         recent_decisions=recent_decisions,
         market_context=market_context,
         strategy_evidence=strategy_evidence,
+        selection_evidence=selection_evidence,
     )
     messages = [
         {
@@ -124,6 +130,21 @@ def generate_ai_trade_decision(
         decision["confidence"] = "低"
         decision["summary"] = f"尚未验证，先观察：{strategy_evidence['reason']}"
         decision["reasoning"] = [strategy_evidence["reason"], *decision.get("reasoning", [])][:5]
+    if decision["action"] == "buy":
+        gate = market_context["trade_gate"]
+        assets = float((portfolio.get("account") or {}).get("total_assets") or 0)
+        cap = assets * _selection_industry_cap_pct(gate) / 100
+        order_value = float(decision.get("buy_price") or snapshot.get("price") or 0) * decision["quantity"]
+        notice_hold = selection_evidence["notice_hold"]
+        industry_hold = (
+            selection_evidence["industry"] and assets > 0
+            and selection_evidence["industry_position_value"] + order_value > cap
+        )
+        if notice_hold or industry_hold:
+            reason = ("近期公告标题命中高风险词，先阅读公告原文。"
+                      if notice_hold else "加仓后行业占比会超过本轮行业额度。")
+            decision.update(action="watch", quantity=0, position_size_pct=0, confidence="低", summary=reason)
+            decision["reasoning"] = [reason, *decision.get("reasoning", [])][:5]
     return _insert_trade_decision(
         account_id=account_id,
         provider=prepared["provider"],
@@ -134,6 +155,8 @@ def generate_ai_trade_decision(
             "policy_version": RISK_POLICY_VERSION,
             "market_context": market_context,
             "strategy_evidence": strategy_evidence,
+            "selection_evidence": selection_evidence,
+            "industry_exposure": selection_summary,
             "input_prompt": input_prompt,
         },
     )
@@ -351,6 +374,85 @@ def _build_strategy_evidence_context(
     }
 
 
+def _selection_industry_cap_pct(gate):
+    return min(gate["max_total_position_pct"], 2 * gate["max_single_position_pct"])
+
+
+def _select_candidates(candidates, *, limit, total_assets, cash_balance, current_market_value,
+                       market_context, topic_context, research_enabled):
+    gate = market_context["trade_gate"]
+    max_total = total_assets * gate["max_total_position_pct"] / 100
+    budget = max(0, min(cash_balance, max_total - current_market_value))
+    single_cap = total_assets * gate["max_single_position_pct"] / 100
+    industry_cap = total_assets * _selection_industry_cap_pct(gate) / 100
+    planned_cash = 0.0
+    planned_industry = Counter()
+    recommendations = []
+    decisions = {}
+    priority = {"support": 2, "caution": 1, "untested": 0, "block": -1}
+
+    def ranking(candidate):
+        strategy = candidate["strategy_evidence"]["action"]
+        research = candidate["selection_evidence"]
+        adjusted_priority = 1 if research_enabled and strategy == "support" and research["notice_hold"] else priority[strategy]
+        score = candidate["score"] + (research["score_delta"] if research_enabled else 0)
+        return adjusted_priority, score, candidate.get("amount") or 0
+
+    for candidate in sorted(candidates, key=ranking, reverse=True):
+        code = candidate["stock_code"]
+        evidence = candidate["strategy_evidence"]
+        research = candidate["selection_evidence"]
+        price = float(candidate.get("price") or 0)
+        reason = evidence["reason"]
+        action, quantity = "skip", 0
+        key = (research["classification"], research["industry"])
+        if evidence["action"] == "block":
+            pass
+        elif len(recommendations) >= limit:
+            reason = "通过初筛，排序未进入本轮展示名额"
+        elif price <= 0:
+            reason = "缺少有效报价"
+        elif research_enabled and research["notice_hold"]:
+            action, reason = "watch", "近期公告标题命中高风险词，先阅读公告原文"
+        elif evidence["action"] != "support":
+            action = "watch"
+        else:
+            remaining = budget - planned_cash
+            room = single_cap
+            if research_enabled and research["industry"]:
+                existing = research["industry_position_value"] + planned_industry[key]
+                room = min(single_cap, max(0, industry_cap - existing))
+            if price * 100 > room and room < single_cap:
+                action, reason = "watch", "加仓后行业占比会超过本轮行业额度"
+            elif remaining <= 0 or price * 100 > cash_balance - planned_cash or price * 100 > room:
+                reason = "剩余现金或单票额度不足一手"
+            else:
+                multiplier = float(evidence.get("position_multiplier") or 1)
+                quantity = int((min(room, remaining) * multiplier) // price // 100) * 100
+                if quantity < 100:
+                    quantity = 100 if price * 100 <= remaining else 0
+                if quantity >= 100:
+                    action = "buy"
+                else:
+                    reason = "总仓位剩余额度不足一手"
+
+        if action != "skip":
+            recommendation = _build_recommendation_item(
+                {**candidate, "score": round(ranking(candidate)[1], 2)}, quantity=quantity,
+                market_context=market_context, topic_context=topic_context, total_assets=total_assets,
+            )
+            recommendation["selection_evidence"] = research
+            recommendation["selection_reason"] = reason
+            if action == "watch":
+                recommendation["entry_reason"] = reason
+            recommendations.append(recommendation)
+            if action == "buy":
+                planned_cash += recommendation["estimated_cash"]
+                planned_industry[key] += recommendation["estimated_cash"]
+        decisions[code] = {"action": action, "reason": reason}
+    return recommendations, decisions, planned_cash, budget
+
+
 def generate_trade_recommendations(
     *,
     account_id: str = DEFAULT_ACCOUNT_ID,
@@ -446,71 +548,37 @@ def generate_trade_recommendations(
     candidate_validations = load_candidate_validations(all_candidate_codes)
     evidence_result = _merge_candidate_validation_results(stability_result, candidate_validations)
 
-    scored_candidates = []
+    selection_by_code, selection_summary = load_selection_research(base_candidates, portfolio, expected_trade_date)
     for candidate in base_candidates:
         strategy_evidence = _build_candidate_strategy_evidence(
-            candidate["stock_code"],
-            stability_result=evidence_result,
+            candidate["stock_code"], stability_result=evidence_result,
             current_market_regime=market_context.get("regime"),
         )
         strategy_candidate_actions[strategy_evidence["action"]] += 1
-        if strategy_evidence["action"] == "block":
-            continue
-        score = float(candidate["base_score"])
-        score += float(strategy_evidence.get("score_adjustment") or 0)
-        candidate["score"] = round(score, 2)
+        candidate["score"] = round(candidate["base_score"] + float(strategy_evidence.get("score_adjustment") or 0), 2)
         candidate["strategy_evidence"] = strategy_evidence
-        scored_candidates.append(candidate)
+        candidate["selection_evidence"] = selection_by_code[candidate["stock_code"]]
 
-    evidence_priority = {"support": 2, "caution": 1, "untested": 0}
-    scored_candidates.sort(
-        key=lambda item: (
-            evidence_priority.get((item.get("strategy_evidence") or {}).get("action"), 0),
-            item["score"],
-            item.get("amount") or 0,
-        ),
-        reverse=True,
-    )
-
-    trade_gate = market_context["trade_gate"]
     current_market_value = float(account.get("market_value") or 0)
-    max_total_market_value = total_assets * float(trade_gate["max_total_position_pct"]) / 100
-    target_deploy_cash = max(0.0, min(cash_balance, max_total_market_value - current_market_value))
-    per_position_cap = max(0.0, total_assets * float(trade_gate["max_single_position_pct"]) / 100)
-    planned_cash = 0.0
-    recommendations: list[dict[str, Any]] = []
-
-    for candidate in scored_candidates:
-        if len(recommendations) >= target_limit:
-            break
-        price = float(candidate.get("price") or 0)
-        if price <= 0:
-            continue
-        evidence_action = (candidate.get("strategy_evidence") or {}).get("action")
-        quantity = 0
-        if evidence_action == "support":
-            remaining_budget = target_deploy_cash - planned_cash
-            lot_cash = price * 100
-            if remaining_budget <= 0 or lot_cash > cash_balance - planned_cash or lot_cash > per_position_cap:
-                continue
-            position_multiplier = float((candidate.get("strategy_evidence") or {}).get("position_multiplier") or 1.0)
-            quantity_budget = min(per_position_cap, remaining_budget) * position_multiplier
-            quantity = int(quantity_budget // price // 100) * 100
-            if quantity < 100:
-                quantity = 100 if lot_cash <= remaining_budget else 0
-            if quantity < 100:
-                continue
-
-        recommendation = _build_recommendation_item(
-            candidate,
-            quantity=quantity,
-            market_context=market_context,
-            topic_context=topic_context,
-            total_assets=total_assets,
-        )
-        recommendations.append(recommendation)
-        if recommendation["action"] == "buy":
-            planned_cash += float(recommendation["estimated_cash"])
+    selection_inputs = dict(limit=target_limit, total_assets=total_assets, cash_balance=cash_balance,
+                            current_market_value=current_market_value, market_context=market_context,
+                            topic_context=topic_context)
+    _, baseline_decisions, _, _ = _select_candidates(base_candidates, **selection_inputs, research_enabled=False)
+    recommendations, decisions, planned_cash, target_deploy_cash = _select_candidates(
+        base_candidates, **selection_inputs, research_enabled=True,
+    )
+    audit = []
+    for candidate in base_candidates:
+        code = candidate["stock_code"]
+        audit.append({
+            "stock_code": code, "stock_name": candidate["stock_name"], "trade_time": candidate["trade_time"],
+            "price": candidate["price"], "change_pct": candidate["change_pct"],
+            "turnover_ratio": candidate["turnover_ratio"], "volume_ratio": candidate["volume_ratio"],
+            "baseline_score": candidate["score"],
+            "research_score": round(candidate["score"] + candidate["selection_evidence"]["score_delta"], 2),
+            "decision": decisions[code], "baseline": baseline_decisions[code],
+            "strategy": candidate["strategy_evidence"], "research": candidate["selection_evidence"],
+        })
 
     followup_validation_codes = [
         str(item["stock_code"])
@@ -545,6 +613,14 @@ def generate_trade_recommendations(
         "target_codes": prevalidation_target_codes,
         "available_validations": len(candidate_validations),
     }
+    strategy_context["selection_research"] = {
+        **selection_summary,
+        "version": SELECTION_RULE_VERSION,
+        "market_gate_reasons": market_context["trade_gate"]["reasons"],
+        "evaluated_count": len(audit),
+        "action_counts": dict(Counter(row["decision"]["action"] for row in audit)),
+        "industry_cap_pct": _selection_industry_cap_pct(market_context["trade_gate"]),
+    }
     run_id = _insert_recommendation_run(
         account_id=account_id,
         account_snapshot=account_snapshot,
@@ -552,6 +628,7 @@ def generate_trade_recommendations(
         topic_context=topic_context,
         strategy_context=strategy_context,
         recommendations=recommendations,
+        audit=audit, trade_date=expected_trade_date,
         generated_at=generated_at,
     )
 
@@ -802,6 +879,8 @@ def _insert_recommendation_run(
     topic_context: dict[str, Any],
     strategy_context: dict[str, Any],
     recommendations: list[dict[str, Any]],
+    audit: list[dict[str, Any]],
+    trade_date: str,
     generated_at: str,
 ) -> int:
     with get_connection() as connection:
@@ -827,6 +906,14 @@ def _insert_recommendation_run(
             ),
         )
         run_id = int(cursor.lastrowid)
+        connection.executemany(
+            """
+            INSERT INTO ai_candidate_audit (run_id, stock_code, trade_date, baseline_action, action, details_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [(run_id, row["stock_code"], trade_date, row["baseline"]["action"], row["decision"]["action"],
+              json.dumps(row, ensure_ascii=False)) for row in audit],
+        )
         register_recommendation_items(
             connection,
             run_id=run_id,
@@ -1034,6 +1121,7 @@ def _build_trade_user_prompt(
     recent_decisions: list[dict[str, Any]],
     market_context: dict[str, Any],
     strategy_evidence: dict[str, Any],
+    selection_evidence: dict[str, Any],
 ) -> str:
     research = detail.get("research") or {}
     feeds = detail.get("feeds") or {}
@@ -1063,6 +1151,7 @@ def _build_trade_user_prompt(
     margin_financing = feeds.get("margin_financing") or []
 
     context = {
+        "selection_evidence": selection_evidence,
         "target_stock": {
             "stock_code": snapshot.get("stock_code"),
             "stock_name": snapshot.get("stock_name"),
